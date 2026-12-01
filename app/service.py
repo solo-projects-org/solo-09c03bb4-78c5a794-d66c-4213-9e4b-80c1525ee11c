@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from . import accounting
@@ -31,6 +32,13 @@ from .errors import (
 # --------------------------------------------------------------------------- #
 # 行 -> dict
 # --------------------------------------------------------------------------- #
+
+def _col(row: sqlite3.Row, name: str, default: Any = None) -> Any:
+    """按列名取 Row 值；旧库缺列（迁移前的极端情况）时回退 default。"""
+    try:
+        return row[name]
+    except (IndexError, KeyError):
+        return default
 
 def _inspection_dict(row: sqlite3.Row) -> dict[str, Any]:
     data = {
@@ -58,16 +66,43 @@ def _inspection_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _areas_dict(area_row: sqlite3.Row, plate_row: sqlite3.Row) -> dict[str, Any]:
+    return _areas_dict_from_values(
+        plate_row,
+        pass_area_mm2=area_row["pass_area_mm2"],
+        repaint_area_mm2=area_row["repaint_area_mm2"],
+        uninspected_area_mm2=area_row["uninspected_area_mm2"],
+        total_area_mm2=area_row["total_area_mm2"],
+        total_order_count=int(_col(area_row, "total_order_count", 0) or 0),
+        active_order_count=int(_col(area_row, "active_order_count", 0) or 0),
+        computed_at=area_row["computed_at"],
+    )
+
+
+def _areas_dict_from_values(
+    plate_row: sqlite3.Row,
+    *,
+    pass_area_mm2: int,
+    repaint_area_mm2: int,
+    uninspected_area_mm2: int,
+    total_area_mm2: int,
+    total_order_count: int,
+    active_order_count: int,
+    computed_at: Optional[str],
+) -> dict[str, Any]:
     data = {
-        "plate_no": area_row["plate_no"],
+        "plate_no": plate_row["plate_no"],
         "length_mm": plate_row["length_mm"],
         "width_mm": plate_row["width_mm"],
-        "total_area_mm2": area_row["total_area_mm2"],
-        "pass_area_mm2": area_row["pass_area_mm2"],
-        "repaint_area_mm2": area_row["repaint_area_mm2"],
-        "uninspected_area_mm2": area_row["uninspected_area_mm2"],
-        "active_order_count": area_row["active_order_count"],
-        "computed_at": area_row["computed_at"],
+        "total_area_mm2": total_area_mm2,
+        "pass_area_mm2": pass_area_mm2,
+        "repaint_area_mm2": repaint_area_mm2,
+        "uninspected_area_mm2": uninspected_area_mm2,
+        # 总单数含已撤单；有效单数仅 active。两者与三类面积同处一行汇总。
+        "total_order_count": total_order_count,
+        "active_order_count": active_order_count,
+        "computed_at": computed_at or datetime.now(timezone.utc).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        ),
     }
     # 常见命名别名，方便不同核对脚本取值。
     data["qualified_area_mm2"] = data["pass_area_mm2"]
@@ -117,10 +152,25 @@ def _active_orders(conn: sqlite3.Connection, plate_no: str) -> list[accounting.I
     ]
 
 
+def _order_counts(conn: sqlite3.Connection, plate_no: str) -> tuple[int, int]:
+    """同一事务/快照内聚合 ``(总单数含已撤, 有效单数)``。
+
+    计数永远由 ``inspections.status`` 聚合得到，不做增量加减：
+    撤单只改状态，重复撤单天然不会多扣有效数。
+    """
+    row = conn.execute(
+        "SELECT COUNT(*) AS total, "
+        "COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active "
+        "FROM inspections WHERE plate_no = ?",
+        (plate_no,),
+    ).fetchone()
+    return int(row["total"]), int(row["active"])
+
+
 def _recompute_and_store(
     conn: sqlite3.Connection, plate_row: sqlite3.Row
 ) -> dict[str, Any]:
-    """在当前事务内重算并 upsert 面积，返回 AreasOut 兼容 dict。"""
+    """在当前事务内重算并 upsert 面积+计数，返回 AreasOut 兼容 dict。"""
     plate_no = plate_row["plate_no"]
     orders = _active_orders(conn, plate_no)
     try:
@@ -128,21 +178,31 @@ def _recompute_and_store(
             plate_row["length_mm"], plate_row["width_mm"], orders
         )
     except accounting.AccountingError as exc:
-        # 交给上层事务回滚；不写任何新面积。
+        # 交给上层事务回滚；不写任何新面积/计数。
         raise AccountingFailed(f"核算失败，已沿用原数据：{exc}") from exc
+
+    # 计数与面积在同一事务内取自同一份 inspections 状态；
+    # len(orders) 应与 active 聚合一致，这里以 SQL 聚合为准（含并发保护下
+    # 同一事务读到的快照）。
+    total_count, active_count = _order_counts(conn, plate_no)
+    if active_count != len(orders):  # 理论上不可能；防御性断言式兜底
+        active_count = len(orders)
 
     conn.execute(
         """
         INSERT INTO plate_areas
             (plate_no, pass_area_mm2, repaint_area_mm2, uninspected_area_mm2,
-             total_area_mm2, active_order_count, computed_at)
-        VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+             total_area_mm2, total_order_count, active_order_count,
+             counts_ready, computed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
         ON CONFLICT(plate_no) DO UPDATE SET
             pass_area_mm2       = excluded.pass_area_mm2,
             repaint_area_mm2     = excluded.repaint_area_mm2,
             uninspected_area_mm2 = excluded.uninspected_area_mm2,
             total_area_mm2       = excluded.total_area_mm2,
+            total_order_count    = excluded.total_order_count,
             active_order_count   = excluded.active_order_count,
+            counts_ready         = 1,
             computed_at          = datetime('now')
         """,
         (
@@ -151,33 +211,118 @@ def _recompute_and_store(
             breakdown.repaint_area_mm2,
             breakdown.uninspected_area_mm2,
             breakdown.total_area_mm2,
-            len(orders),
+            total_count,
+            active_count,
         ),
     )
     area_row = _get_area_row(conn, plate_no)
     return _areas_dict(area_row, plate_row)
 
 
-def _plate_snapshot(conn: sqlite3.Connection, plate_row: sqlite3.Row) -> dict[str, Any]:
-    areas = _areas_dict(_get_area_row(conn, plate_row["plate_no"]), plate_row)
-    total_count = conn.execute(
-        "SELECT COUNT(*) AS c FROM inspections WHERE plate_no = ?",
-        (plate_row["plate_no"],),
-    ).fetchone()["c"]
-    active_count = conn.execute(
-        "SELECT COUNT(*) AS c FROM inspections WHERE plate_no = ? AND status = 'active'",
-        (plate_row["plate_no"],),
-    ).fetchone()["c"]
+def _build_snapshot(conn: sqlite3.Connection, plate_row: sqlite3.Row) -> dict[str, Any]:
+    """组装一个板的响应快照（总单数/有效单数/三类面积）。
+
+    调用方必须已在一个事务/读快照内（公开查询用显式 ``BEGIN`` 包住整个
+    列表/详情；写路径则处在 ``BEGIN IMMEDIATE`` 写事务中）。这样本函数内
+    对 ``plate_areas`` 汇总行与 ``inspections`` 计数的读取都落在**同一个
+    已提交快照**上，不会出现“新单数 + 旧返涂面积”的拼接。
+
+    * 汇总行 ``counts_ready=1``（新库或经过新代码写入/补齐）：计数直接取
+      汇总列，日常查板不遍历历史单据；
+    * ``counts_ready=0``（旧库刚补列、补齐尚未成功/失败）：面积仍取汇总行，
+      计数在同一快照内实时聚合兜底，保证补齐失败也能正确取数；
+    * 连汇总行都缺失的极旧库：同一快照内现算面积与计数（只读）。
+    """
+    plate_no = plate_row["plate_no"]
+    area_row = conn.execute(
+        "SELECT * FROM plate_areas WHERE plate_no = ?", (plate_no,)
+    ).fetchone()
+
+    if area_row is not None and int(_col(area_row, "counts_ready", 0) or 0) == 1:
+        areas = _areas_dict(area_row, plate_row)
+        total_count = int(areas["total_order_count"])
+        active_count = int(areas["active_order_count"])
+    elif area_row is not None:
+        # 旧库计数未就绪：面积用已提交汇总行，计数在同一快照内实时聚合兜底，
+        # 并把正确计数写回 areas，保证嵌套 areas 与顶层计数一致。
+        areas = _areas_dict(area_row, plate_row)
+        total_count, active_count = _order_counts(conn, plate_no)
+        areas["total_order_count"] = total_count
+        areas["active_order_count"] = active_count
+    else:
+        # 极旧库没有 plate_areas 行：在同一快照内按当前有效单现算（只读）。
+        orders = _active_orders(conn, plate_no)
+        try:
+            breakdown = accounting.compute_areas(
+                plate_row["length_mm"], plate_row["width_mm"], orders
+            )
+        except accounting.AccountingError as exc:
+            raise AccountingFailed(f"核算失败，无法生成板快照：{exc}") from exc
+        total_count, active_count = _order_counts(conn, plate_no)
+        areas = _areas_dict_from_values(
+            plate_row,
+            pass_area_mm2=breakdown.pass_area_mm2,
+            repaint_area_mm2=breakdown.repaint_area_mm2,
+            uninspected_area_mm2=breakdown.uninspected_area_mm2,
+            total_area_mm2=breakdown.total_area_mm2,
+            total_order_count=total_count,
+            active_order_count=active_count,
+            computed_at=None,
+        )
+
     return {
-        "plate_no": plate_row["plate_no"],
+        "plate_no": plate_no,
         "length_mm": plate_row["length_mm"],
         "width_mm": plate_row["width_mm"],
         "created_at": plate_row["created_at"],
         "updated_at": plate_row["updated_at"],
+        # 规范字段：inspection_count=总单数（含已撤），
+        # active_inspection_count=有效单数；另给语义化别名。
         "inspection_count": total_count,
         "active_inspection_count": active_count,
+        "total_order_count": total_count,
+        "active_order_count": active_count,
         "areas": areas,
     }
+
+
+# 向后兼容旧的私有函数名（语义已升级为“在调用方事务/快照内组装”）。
+_plate_snapshot = _build_snapshot
+
+
+def _read_snapshot(
+    db_path: Optional[str], plate_no: Optional[str]
+) -> list[dict[str, Any]]:
+    """在单个读事务/快照内读取全部（或单板）快照。
+
+    WAL 下显式 ``BEGIN`` 的只读事务不会阻塞写事务；事务只覆盖几条短查询，
+    清单读取期间检验员仍可补单/撤单。
+    """
+    conn = connect(db_path)
+    try:
+        conn.execute("BEGIN")
+        try:
+            if plate_no is None:
+                plate_rows = conn.execute(
+                    "SELECT * FROM plates ORDER BY created_at, plate_no"
+                ).fetchall()
+            else:
+                plate_rows = conn.execute(
+                    "SELECT * FROM plates WHERE plate_no = ?", (plate_no,)
+                ).fetchall()
+                if not plate_rows:
+                    raise PlateNotFound(plate_no)
+            snapshots = [_build_snapshot(conn, row) for row in plate_rows]
+            conn.execute("COMMIT")
+            return snapshots
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+    finally:
+        conn.close()
 
 
 def _run_write(db_path: Optional[str], fn) -> Any:
@@ -222,36 +367,25 @@ def register_plate(
         plate_row = _get_plate_row(conn, plate_no)
         # 没有任何检验单：整板都是未检面积。与登记同一事务生效。
         _recompute_and_store(conn, plate_row)
-        return _plate_snapshot(conn, plate_row)
+        return _build_snapshot(conn, plate_row)
 
     return _run_write(db_path, work)
 
 
 def list_plates(db_path: Optional[str] = None) -> list[dict[str, Any]]:
-    conn = connect(db_path)
-    try:
-        rows = conn.execute("SELECT * FROM plates ORDER BY created_at, plate_no").fetchall()
-        return [_plate_snapshot(conn, row) for row in rows]
-    finally:
-        conn.close()
+    """全部钢板的汇总快照；整个列表在单个读事务/同一快照内组装。"""
+    return _read_snapshot(db_path, None)
 
 
 def get_plate(plate_no: str, db_path: Optional[str] = None) -> dict[str, Any]:
-    conn = connect(db_path)
-    try:
-        plate_row = _get_plate_row(conn, plate_no)
-        return _plate_snapshot(conn, plate_row)
-    finally:
-        conn.close()
+    """单板详情：总单数/有效单数/三类面积取自同一已提交快照。"""
+    snapshots = _read_snapshot(db_path, plate_no)
+    return snapshots[0]
 
 
 def get_areas(plate_no: str, db_path: Optional[str] = None) -> dict[str, Any]:
-    conn = connect(db_path)
-    try:
-        plate_row = _get_plate_row(conn, plate_no)
-        return _areas_dict(_get_area_row(conn, plate_no), plate_row)
-    finally:
-        conn.close()
+    # 复用同一快照组装：旧库未补齐时面积取汇总行、计数同快照兜底。
+    return _read_snapshot(db_path, plate_no)[0]["areas"]
 
 
 # --------------------------------------------------------------------------- #
@@ -324,7 +458,9 @@ def cancel_inspection(
             raise InspectionNotFound(plate_no, seq)
 
         if row["status"] == "cancelled":
-            areas = _areas_dict(_get_area_row(conn, plate_no), plate_row)
+            # 重复撤单幂等：不做任何写操作、不重复扣减；在当前事务快照内
+            # 返回与查询路径一致的汇总（旧库未补齐时计数走兜底聚合）。
+            areas = _build_snapshot(conn, plate_row)["areas"]
             return {
                 "inspection": _inspection_dict(row),
                 "areas": areas,
@@ -358,6 +494,113 @@ def recalculate(plate_no: str, db_path: Optional[str] = None) -> dict[str, Any]:
         return _recompute_and_store(conn, plate_row)
 
     return _run_write(db_path, work)
+
+
+# --------------------------------------------------------------------------- #
+# 旧库计数补齐 / 重试
+# --------------------------------------------------------------------------- #
+
+def backfill_status(db_path: Optional[str] = None) -> dict[str, Any]:
+    """汇总补齐进度：总板数、计数已就绪板数、待补齐板号列表。"""
+    conn = connect(db_path)
+    try:
+        total_plates = conn.execute(
+            "SELECT COUNT(*) AS c FROM plates"
+        ).fetchone()["c"]
+        ready = conn.execute(
+            "SELECT COUNT(*) AS c FROM plate_areas WHERE counts_ready = 1"
+        ).fetchone()["c"]
+        pending_rows = conn.execute(
+            "SELECT p.plate_no AS plate_no FROM plates p "
+            "LEFT JOIN plate_areas a ON a.plate_no = p.plate_no "
+            "WHERE a.plate_no IS NULL OR COALESCE(a.counts_ready, 0) = 0 "
+            "ORDER BY p.created_at, p.plate_no"
+        ).fetchall()
+        return {
+            "total_plates": int(total_plates),
+            "ready_plates": int(ready),
+            "pending": len(pending_rows),
+            "pending_plates": [row["plate_no"] for row in pending_rows],
+        }
+    finally:
+        conn.close()
+
+
+def backfill_counts(
+    plate_no: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> dict[str, Any]:
+    """旧库计数补齐（可重复执行、可失败重试）。
+
+    * 启动时 ``connect`` 已完成幂等补列；本函数逐板在**独立的
+      ``BEGIN IMMEDIATE`` 事务**内把三类面积 + 总/有效计数与
+      ``inspections`` 对齐，并置 ``counts_ready=1``。
+    * 不传 ``plate_no`` 时只处理待补齐板（无汇总行或 ``counts_ready=0``）；
+      显式传 ``plate_no`` 时强制重对齐该板（用于失败后重试）。
+    * 单板失败只回滚该板并记录到报告，不影响其他板，也不影响在线查询与
+      补撤：读路径对未就绪板用同一快照 COUNT 兜底，写路径会在同一事务内
+      自愈该板汇总。
+    """
+    conn = connect(db_path)
+    report: dict[str, Any] = {
+        "ok": True,
+        "plate_no": plate_no,
+        "scanned": 0,
+        "backfilled": 0,
+        "skipped": 0,
+        "failed": 0,
+        "plates": [],
+    }
+    try:
+        if plate_no is not None:
+            plate_rows = conn.execute(
+                "SELECT * FROM plates WHERE plate_no = ?", (plate_no,)
+            ).fetchall()
+            if not plate_rows:
+                raise PlateNotFound(plate_no)
+        else:
+            plate_rows = conn.execute(
+                "SELECT * FROM plates ORDER BY created_at, plate_no"
+            ).fetchall()
+
+        for plate_row in plate_rows:
+            pn = plate_row["plate_no"]
+            entry: dict[str, Any] = {"plate_no": pn}
+            report["scanned"] += 1
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                area_row = conn.execute(
+                    "SELECT counts_ready FROM plate_areas WHERE plate_no = ?",
+                    (pn,),
+                ).fetchone()
+                already_ready = (
+                    area_row is not None
+                    and int(_col(area_row, "counts_ready", 0) or 0) == 1
+                )
+                if already_ready and plate_no is None:
+                    conn.execute("COMMIT")
+                    report["skipped"] += 1
+                    entry["status"] = "ready"
+                else:
+                    # 复用统一的“重算面积 + 聚合计数 + upsert”逻辑，
+                    # 成功后 counts_ready=1，与单据变更走完全相同的生效路径。
+                    _recompute_and_store(conn, plate_row)
+                    conn.execute("COMMIT")
+                    report["backfilled"] += 1
+                    entry["status"] = "backfilled"
+            except Exception as exc:  # 单板隔离：记录后继续处理其余板
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                report["failed"] += 1
+                report["ok"] = False
+                entry["status"] = "failed"
+                entry["error"] = f"{type(exc).__name__}: {exc}"
+            report["plates"].append(entry)
+        return report
+    finally:
+        conn.close()
 
 
 def list_inspections(

@@ -233,6 +233,8 @@ class AreasOut(BaseModel):
     pass_area_mm2: int
     repaint_area_mm2: int
     uninspected_area_mm2: int
+    # 总单数（含已撤单）与有效单数（active），与三类面积同属一行汇总。
+    total_order_count: int = 0
     active_order_count: int
     computed_at: str
 
@@ -272,6 +274,9 @@ class PlateOut(BaseModel):
     width_mm: int
     created_at: str
     updated_at: str
+    # 总单数（含已撤单）/ 有效单数；与 areas 内同名字段一致。
     inspection_count: int
     active_inspection_count: int
+    total_order_count: int = 0
+    active_order_count: int = 0
     areas: AreasOut

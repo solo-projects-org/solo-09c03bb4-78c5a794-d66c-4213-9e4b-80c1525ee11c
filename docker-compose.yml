@@ -17,6 +17,14 @@ services:
       TZ: UTC
     volumes:
       - coating-data:/data
+    # 启动前对旧库做一次计数补齐（幂等、逐板事务）。即使补齐失败（如旧数据
+    # 脏矩形导致核算失败）也不阻塞启动：API 读路径对未就绪板用同快照 COUNT
+    # 兜底，仍可查板/补撤；之后可用 `docker compose run --rm backfill` 或
+    # `curl -X POST localhost:8000/maintenance/backfill` 重试。
+    command:
+      - sh
+      - -c
+      - "python scripts/backfill_counts.py || true; exec uvicorn app.main:app --host 0.0.0.0 --port 8000"
     healthcheck:
       test:
         - "CMD"
@@ -42,6 +50,22 @@ services:
     environment:
       API_BASE_URL: http://api:8000
     command: ["python", "scripts/demo_api.py"]
+
+  # 旧库计数补齐 / 失败重试的一次性维护容器：
+  #   docker compose run --rm backfill            # 补齐所有待补齐板
+  #   docker compose run --rm backfill P-001     # 重试指定板
+  backfill:
+    image: coating-accounting-api:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["maintenance"]
+    environment:
+      DB_PATH: /data/coating.db
+      TZ: UTC
+    volumes:
+      - coating-data:/data
+    command: ["python", "scripts/backfill_counts.py"]
 
 volumes:
   coating-data:

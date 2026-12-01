@@ -7,6 +7,16 @@
 面积。检验单与面积在同一个 SQLite 事务内生效，核算失败整体回滚、沿用原数据；
 同板交错提交由 `BEGIN IMMEDIATE` 串行化，最终面积反映所有已生效变更。
 
+> **交班清点一致性修复（第二轮）**：`GET /plates` 与单板详情中每块板的
+> **总单数（含已撤）、有效单数、三类面积现在取自同一个 SQLite 已提交快照**
+> （单个读事务 + 汇总表一行），不再“先读面积、再分两条 COUNT 读计数”地
+> 跨语句拼接。计数直接存放在 `plate_areas` 汇总列（`total_order_count` /
+> `active_order_count` / `counts_ready`），日常查板只 JOIN 汇总表、不遍历
+> 历史单据。旧版 SQLite 库首次连接自动幂等补列；`POST /maintenance/backfill`
+> 与 `scripts/backfill_counts.py` 逐板补齐计数，单板失败隔离、读路径同快照
+> COUNT 兜底（补齐失败也能正确取数），故障排除后可反复重试；Compose 启动
+> 前会 best-effort 跑一次补齐。
+
 - 技术栈：FastAPI + Pydantic v2 + SQLite（WAL）+ Uvicorn
 - 启动：`docker compose up --build`，文档地址 <http://localhost:8000/docs>
 - 试跑：`docker compose run --rm demo` 或 `bash scripts/demo.sh`
@@ -30,6 +40,11 @@
 | 同板交错提交反映所有已生效变更 | `service._run_write` 用 `BEGIN IMMEDIATE` | 写事务串行化，事务内读全部 active 单重算后一起提交；并发测试 50 项全绿 |
 | 检验单和面积一起生效，核算失败沿用原数据 | 单事务 + 异常 rollback | 故障注入测试验证：核算抛错时 500，单据与面积均回滚 |
 | Docker Compose 启动 + 可试跑请求 | `Dockerfile`、`docker-compose.yml`、`scripts/` | 含 API 服务、健康检查、可选 `demo` 一次性试跑容器、curl 脚本、Python 演示与实测脚本 |
+| 列表/详情各板计数与三类面积取自同一已提交状态 | `service._read_snapshot` / `_build_snapshot` | 公开查询显式 `BEGIN` 单个读事务，先读 `plates` 再读汇总行/兜底计数，全部语句共享一个快照；写路径在 `BEGIN IMMEDIATE` 事务内复用同一组装函数 |
+| 日常查板直接取汇总、不遍历历史单据 | `plate_areas.total_order_count/active_order_count` | 计数与面积在同一写事务内由 `_recompute_and_store` 聚合落库并置 `counts_ready=1`；就绪板列表/详情只 JOIN `plate_areas`，不扫 `inspections` |
+| 总单数含已撤、重复撤单不多扣有效数 | `service._order_counts` + 软撤单幂等 | 计数一律 `COUNT(*)` 与 `SUM(status='active')` 聚合，不做增量加减；重复撤单 `changed=false` 且不写汇总 |
+| 旧 SQLite 库补计数：可查可补撤、失败可取数、可重试 | `app/db.py:migrate_schema`、`service.backfill_counts/backfill_status`、`scripts/backfill_counts.py`、`POST /maintenance/backfill` | 连接即幂等 `ALTER TABLE ADD COLUMN`；逐板独立立即事务补齐，单板失败回滚并隔离；未就绪板读路径同快照 COUNT 兜底；可按板重试 |
+| 读写交错下清单读取不阻塞补单/撤单 | WAL + 短读事务 | 读事务只覆盖几条短查询（就绪板无核算），WAL 下不阻塞写；`scripts/verify_consistency.py` 8 读线程 × 327 轮与并发写交错 0 违规 |
 
 所有业务路由同时挂载在根路径和 `/api` 前缀下（`/plates` 与 `/api/plates`
 等价），错误响应同时含 FastAPI 惯例的 `detail` 与结构化 `error.code/message`。
@@ -86,21 +101,25 @@
 ├── requirements.txt            # fastapi / uvicorn / pydantic
 ├── pytest.ini
 ├── app/
-│   ├── main.py                 # FastAPI 路由（根路径与 /api 双挂载）、异常处理
+│   ├── main.py                 # FastAPI 路由（根路径与 /api 双挂载）、异常处理、维护接口
 │   ├── schemas.py              # Pydantic 模型 + 中英文/别名入站归一化
-│   ├── service.py              # 事务性业务层（登记/补录/撤单/重算/查询）
+│   ├── service.py              # 事务性业务层（登记/补录/撤单/重算/同快照查询/旧库补齐）
 │   ├── accounting.py           # 纯函数面积核算（坐标压缩 + 最大序号优先）
-│   ├── db.py                   # SQLite 连接、PRAGMA、schema
+│   ├── db.py                   # SQLite 连接、PRAGMA、schema、旧库幂等补列迁移
 │   └── errors.py               # 领域错误 -> HTTP 状态码
 ├── scripts/
 │   ├── demo.sh                 # 可直接试跑的 curl 请求序列（唯一板号，可反复跑）
 │   ├── demo_api.py             # 纯标准库端到端演示（带断言，容器 demo 服务用）
-│   └── verify_live.py          # 收尾实测：撤单恢复 + 同板/跨板并发 + 暴力预言机
+│   ├── verify_live.py          # 收尾实测：撤单恢复 + 同板/跨板并发 + 暴力预言机
+│   ├── verify_consistency.py   # 读写交错快照一致性压测（混合快照检测器 + 预言机）
+│   └── verify_migration.py     # 旧库补列/补齐失败取数/重试的可复现实测（20 项断言）
 └── tests/
     ├── conftest.py             # 每测试独立临时 DB + TestClient
     ├── test_accounting.py      # 算法/优先级/迟到/撤单/30 组随机对拍
     ├── test_api.py             # HTTP 全流程、别名、错误码、故障注入回滚
-    └── test_concurrency.py      # 多线程服务层 + 真实 uvicorn 的 HTTP 交错并发
+    ├── test_concurrency.py     # 多线程服务层 + 真实 uvicorn 的 HTTP 交错并发
+    ├── test_snapshot_consistency.py  # 同快照不变量 + 6 读线程×读写交错压力
+    └── test_migration.py       # 旧库补列、兜底取数、故障隔离与重试、维护 HTTP 端点
 ```
 
 ## 5. 快速开始
@@ -171,6 +190,13 @@ python -m pytest tests/ -q
 | GET | `/plates/{plate_no}/inspections/{seq}` | 单张单据 | 200 |
 | POST | `/plates/{plate_no}/inspections/{seq}/cancel` | 撤单（软删 + 重算，幂等） | 200 |
 | DELETE | `/plates/{plate_no}/inspections/{seq}` | 撤单的 REST 别名 | 200 |
+| GET | `/maintenance/backfill` | 旧库计数补齐进度（`total_plates/ready_plates/pending/pending_plates`） | 200 |
+| POST | `/maintenance/backfill[?plate_no=P-001]` | 逐板补齐计数+面积汇总；单板失败隔离，返回逐板报告，可重复调用重试 | 200（报告 `ok=false` 表示有板失败） |
+
+> 维护路由同样挂在 `/api` 前缀下（如 `POST /api/maintenance/backfill`）。
+> 命令行等价物：`python scripts/backfill_counts.py [plate_no]`（有板失败时
+> 退出码 2，全部就绪退出码 0）；Compose 中可用
+> `docker compose run --rm backfill [plate_no]`。
 
 检验单请求体（规范）：
 
@@ -316,3 +342,182 @@ YAML 解析校验，服务名 `api`/`demo` 与命名卷 `coating-data` 结构正
 6. 本次实测产生的临时数据库与日志位于 `/tmp`（`/tmp/coating-final`、
    `/tmp/final-verify.log`、`/tmp/final-demo.log`、`/tmp/demo-sh.log`），
    不在仓库内；仓库内没有残留 `*.db` 文件（`.gitignore` 已覆盖）。
+
+---
+
+## 9. 交班清点一致性修复（第二轮，2026-12-01）
+
+### 9.1 问题复现与根因
+
+交班清点时有人刚补单，`GET /plates` / `GET /plates/{plate_no}` 可能返回
+**新的单据计数与旧的返涂面积**。根因在旧 `service._plate_snapshot`：
+
+```python
+areas = _areas_dict(_get_area_row(conn, ...), plate_row)   # 语句 1：读 plate_areas
+total_count  = conn.execute("SELECT COUNT(*) ...")        # 语句 2：读 inspections
+active_count = conn.execute("SELECT COUNT(*) ... active")  # 语句 3：读 inspections
+```
+
+连接为 `isolation_level=None`（autocommit），三条 SELECT 各自开启并结束自己
+的读快照；写事务恰好在语句 1 与语句 2 之间提交时，响应就把**旧快照的面积/
+汇总有效数**与**新快照的计数**拼在一起。列表逐板循环时窗口更多。此外旧
+`plate_areas` 只有 `active_order_count`（且详情顶层计数靠实时 COUNT），
+没有“总单数”汇总列，也没有旧库升级/补齐与失败重试机制。
+
+用 git HEAD 基线代码复制到 `/tmp/baseline-repro`，并在 `_plate_snapshot`
+两条读取之间注入 50ms 调度延迟（仅测试副本，用于确定性拉开窗口），对
+`http://127.0.0.1:8002` 跑 `scripts/verify_consistency.py`：**65 条混合快照
+违规**（如 `顶层有效单数=10 与汇总 active_order_count=8 不一致`、
+`顶层有效单数=29 与汇总 active_order_count=25 不一致`），脚本退出码 1；
+静止终态的面积预言机仍正确——证明缺陷正是读侧跨快照拼接，而非写侧核算。
+
+### 9.2 修复内容
+
+1. **同一快照组装**（`app/service.py`）：新增 `_read_snapshot()`，公开的
+   `list_plates` / `get_plate` / `get_areas` 用显式 `BEGIN` 把“读 plates →
+   读 plate_areas → 必要时同快照 COUNT/现算”包在一个只读事务里，所有语句
+   共享第一个读语句建立的快照，读完即 `COMMIT` 关闭；异常 `ROLLBACK`。
+   写路径（登记/补单/撤单）本就在 `BEGIN IMMEDIATE` 事务内，改为复用
+   `_build_snapshot()`，读到的是本事务已写入的状态。
+2. **计数进入汇总表**（`app/db.py` schema）：`plate_areas` 新增
+   `total_order_count`（总单数，含 cancelled）、`counts_ready`（汇总计数是否
+   已与 inspections 对齐），`active_order_count` 保留。`_recompute_and_store`
+   在同一写事务内用 `_order_counts()`（`COUNT(*)` 与
+   `SUM(status='active')`）聚合两个计数并随三类面积一起 upsert，成功即置
+   `counts_ready=1`。计数由状态聚合而非增量维护：总单数天然含撤单，重复撤单
+   走幂等分支 `changed=false`、不写汇总，绝不会多扣有效数。
+3. **日常查板直接取汇总**：`counts_ready=1` 的板，列表/详情/areas 只读取
+   `plate_areas` 一行（配合 `plates` 维度字段），不再对 `inspections` 做
+   COUNT/遍历；新增 `idx_plate_areas_ready` 辅助待补齐筛选。
+4. **旧库幂等迁移**（`db.migrate_schema`）：每次连接 `init_schema` 先
+   `CREATE TABLE IF NOT EXISTS`，再用 `PRAGMA table_info` 检查并
+   `ALTER TABLE plate_areas ADD COLUMN` 补齐缺失列（并发迁移遇
+   duplicate column 按已迁移处理）；新索引在补列之后创建。不删不改历史数据。
+5. **补齐/失败/重试**：
+   - `service.backfill_counts(plate_no=None)`：逐板在独立
+     `BEGIN IMMEDIATE` 事务内复用 `_recompute_and_store` 对齐面积与计数并置
+     ready；只处理待补齐板（无汇总行或 `counts_ready=0`），显式板号强制
+     重对齐；单板异常回滚并记入报告，**不影响其他板、不影响在线服务**。
+   - 读路径三级兜底：ready=1 用汇总列；ready=0 用汇总面积 + **同一快照**
+     COUNT 计数；连汇总行都没有的极旧库则同快照现算面积。因此补齐未跑或
+     失败时 `GET /plates`、详情、`/areas` 仍返回正确数据。
+   - `service.backfill_status()` + `GET /maintenance/backfill`、
+     `POST /maintenance/backfill[?plate_no=]`（根路径与 `/api` 双挂载）；
+     命令行 `scripts/backfill_counts.py [plate_no]`（有板失败退出码 2）。
+   - `docker-compose.yml` 的 `api` 启动命令改为先
+     `python scripts/backfill_counts.py || true` 再起 uvicorn（补齐失败不
+     阻塞启动）；新增 `maintenance` profile 的一次性 `backfill` 服务用于重试。
+6. **响应字段**：`PlateOut`/`AreasOut` 声明 `total_order_count`；板快照
+   顶层同时提供 `inspection_count`（总）/`active_inspection_count`（有效）
+   与语义别名 `total_order_count`/`active_order_count`，嵌套 `areas` 内同名字段
+   与平铺字段全部同源；既有字段与别名保持不变，旧 50 项测试无需改动即全绿。
+7. **写入失败沿用已提交数据**的既有保证不变：补单/撤单/登记仍统一走
+   `_run_write` 单事务，核算或写入异常整体 rollback（故障注入测试继续通过）。
+
+### 9.3 本轮实测结果（工作区真实执行）
+
+环境：Debian 12 容器内 Python 3.11 + uv 虚拟环境（FastAPI 0.165 /
+Pydantic 2.14 / pytest 9 / httpx），以与 Dockerfile CMD 相同的
+`uvicorn app.main:app --host 127.0.0.1 --port 8000` 实际启动；日志在
+`/tmp/verify-run/`、`/tmp/verify-mig/`、`/tmp/baseline-repro/`。
+
+- **自动化测试 `pytest tests/ -q` → 56 passed**（基线 50 项全绿 + 新增
+  `tests/test_migration.py` 4 项、`tests/test_snapshot_consistency.py` 2 项）。
+- **`scripts/verify_live.py http://127.0.0.1:8000` → 18/18 断言通过，退出 0**
+  （撤单恢复链、24 单同板交错、跨板重算/报检）。
+- **`scripts/demo_api.py` → 退出 0，全部断言通过**；**`bash scripts/demo.sh`
+  → 退出 0**，curl 序列面积依次为
+  `(0,0,720000)→(720000,0,0)→(660000,60000,0)→(670000,50000,0)→撤3→
+  (660000,60000)→撤2→(720000,0,0)`，并可见新计数字段。
+- **读写交错一致性 `scripts/verify_consistency.py` 对修复版 → 0 违规、退出 0**：
+  8 个读线程在 24+12 张并发补单与 20 张并发撤单期间完成 **327 轮**
+  `GET /plates`+详情校验（计数同源、`total>=active`、面积合计=板面积）；
+  终态 `(pass=1092, repaint=836, uninspected=8872)` 与独立逐格暴力预言机
+  一致；总单数 44（含 20 张已撤）、有效 24，与单据列表一致。同一脚本对
+  基线副本 → 65 条混合快照违规、退出 1（见 9.1 对照）。
+- **旧库补齐（服务层）`scripts/verify_migration.py` → 20/20 断言通过**：
+  构造无计数列的旧库（3 板、含已撤单与旧面积行）；首次连接自动补列，补齐前
+  列表/详情/areas 即返回 `P-OLD-1 总3/有效2=(8400,1600,0)`、
+  `P-OLD-2 总1/有效0=(0,0,2500)`；注入 P-FAIL 补齐故障时报告
+  `ok=false, backfilled=2, failed=1`，失败板回滚（ready=0）但仍取数正确、
+  状态显示 pending=1；旧库上补 seq2/撤单/重复撤幂等计数正确；移除故障重试后
+  `pending=0 ready=3`。
+- **旧库补齐（真实 HTTP，:8001 + 旧库 `/tmp/verify-mig/legacy.db`）**：
+  含一块带越界历史矩形（`x2=9999`）的 `P-DIRTY`。补齐前 `GET /plates`
+  三块板计数均正确（兜底）；`POST /maintenance/backfill` 返回
+  `ok=false`（P-DIRTY 失败，错误为矩形超界；P-OK-1/P-OK-2 成功）；失败后
+  `GET /plates/P-DIRTY` 仍返回 `3/3` 与旧面积 `(9600,400,0)`；在旧库
+  `P-OK-1` 上 HTTP 补 seq10（`4/3,(8300,1700)`）→ 撤 seq10（`4/2,
+  (8400,1600)`）→ 重复撤旧单 seq3（`changed=false, 4/2`）均正确；删除脏
+  行后 `POST /maintenance/backfill?plate_no=P-DIRTY` → `ok=true`，状态
+  `pending=0 ready=3`，详情走汇总返回 `2/2,(9600,400,0)`。
+- **CLI**：`DB_PATH=...cli-fail.db python scripts/backfill_counts.py` 首轮
+  因脏板失败**退出码 2**（报告 2 成功 1 失败）；修复脏行后重试**退出码 0**、
+  全部就绪——与 Compose 中 `... || true; exec uvicorn ...` 的启动方式匹配。
+- 运行日志：:8000 共 859 条请求状态 tally 为 753×200 / 102×201 / 2×404 /
+  2×409 / 2×422（均为演示的预期错误路径），**无 5xx、无 Traceback**；
+  :8001 与基线副本日志同样无 Traceback。`docker-compose.yml` 经 YAML 解析与
+  结构核对（api/demo/backfill 三服务、命名卷、启动命令、healthcheck 完整）。
+
+### 9.4 可试跑的 API 请求（Docker Compose 方式）
+
+```bash
+# 在 /workspace 下（具备 Docker 的环境）
+docker compose up --build -d          # 首次构建并启动；api 启动前自动 best-effort 补齐旧库
+docker compose ps                     # api 应为 healthy
+curl -sS http://localhost:8000/health
+
+# 可试跑请求（唯一板号；重复跑换号或 docker compose down -v）
+B=http://localhost:8000; P=P-SHIFT-$(date +%H%M%S)
+curl -sS -X POST $B/plates -H 'Content-Type: application/json' \
+  -d '{"plate_no":"'$P'","length_mm":1200,"width_mm":600}'
+curl -sS -X POST $B/plates/$P/inspections -H 'Content-Type: application/json' \
+  -d '{"seq":1,"x1":0,"y1":0,"x2":1200,"y2":600,"verdict":"pass"}'
+curl -sS -X POST $B/plates/$P/inspections -H 'Content-Type: application/json' \
+  -d '{"seq":2,"x1":100,"y1":100,"x2":400,"y2":300,"verdict":"repaint"}'
+curl -sS $B/plates/$P | python3 -m json.tool   # 总单数=2 有效=2 返涂=60000，同一快照
+curl -sS -X POST $B/plates/$P/inspections/2/cancel   # 撤单：总=2（含撤）有效=1，恢复整板合格
+curl -sS $B/plates                                  # 列表：每板计数与三类面积同源
+
+# 旧库补齐 / 失败重试
+curl -sS $B/maintenance/backfill                    # 查看 pending
+curl -sS -X POST $B/maintenance/backfill            # 全量补齐（报告逐板成败）
+curl -sS -X POST "$B/maintenance/backfill?plate_no=P-001"  # 重试指定板
+docker compose run --rm backfill                    # 等价 CLI 全量补齐
+docker compose exec api python scripts/verify_consistency.py http://127.0.0.1:8000
+docker compose exec api python scripts/verify_migration.py
+docker compose run --rm demo
+```
+
+无 Docker 时的等价本地验证（本沙箱实际执行的方式）：
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt -r requirements-dev.txt
+DB_PATH=./coating.db uvicorn app.main:app --host 127.0.0.1 --port 8000
+# 另一终端
+python scripts/demo_api.py
+python scripts/verify_live.py
+python scripts/verify_consistency.py
+python scripts/verify_migration.py
+pytest tests/ -q
+```
+
+### 9.5 本轮未完成项 / 限制（如实说明）
+
+1. **本沙箱无法实际运行 Docker Compose**：环境本身是特权受限容器
+   （`/.dockerenv` 存在但无 `docker`/`docker-compose`/`podman` 可执行文件、
+   无 `/var/run/docker.sock`、`CapEff=0` 无 root 能力），无法启动守护进程。
+   因此 `docker compose up --build` 留给有 Docker 的环境执行；已做的等价验证：
+   按 `requirements.txt` 全新安装依赖后，用与 Dockerfile CMD 完全相同的
+   uvicorn 命令实际启动服务并跑完所有脚本/测试；`docker-compose.yml` 与
+   `Dockerfile` 经 YAML 解析、结构与命令静态核对，新增脚本均在
+   `COPY scripts ./scripts` 范围内。
+2. 迁移只覆盖本项目已知的 `plate_areas` 计数列缺失形态（含完全无汇总行的
+   兜底现算）；若旧库 schema 还有更老的表结构差异（本仓库历史中不存在），
+   需要再补迁移步骤。补齐为逐板短事务，超大库（数万板）首次补齐会逐板提交，
+   期间在线读写不受阻但补齐耗时与板数线性相关；可随时用端点/CLI 重试。
+3. 维护接口未加鉴权（与既有 API 一致，任务未要求认证）；生产部署应在网关
+   加访问控制，必要时把 `POST /maintenance/backfill` 限制为运维角色。
+4. 按惯例未创建 git commit（用户未要求）；工作区代码与新增测试/脚本均在
+   `/workspace`，可用 `pytest` 与上述脚本复核。

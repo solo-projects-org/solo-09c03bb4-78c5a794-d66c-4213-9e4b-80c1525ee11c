@@ -95,6 +95,8 @@ def root() -> dict:
             "GET  /plates/{plate_no}/inspections/{seq}",
             "POST /plates/{plate_no}/inspections/{seq}/cancel",
             "DELETE /plates/{plate_no}/inspections/{seq}",
+            "GET  /maintenance/backfill",
+            "POST /maintenance/backfill[?plate_no=...]",
         ],
         "api_prefix_alias": "/api",
     }
@@ -200,6 +202,27 @@ def cancel_inspection(plate_no: str, seq: int) -> dict:
 def delete_inspection(plate_no: str, seq: int) -> dict:
     """撤单的 REST 风格别名：等价于 POST .../cancel（软撤单，保留记录）。"""
     return _flatten_areas(service.cancel_inspection(plate_no, seq))
+
+
+# --------------------------------------------------------------------------- #
+# 旧库计数补齐 / 重试（维护接口）
+# --------------------------------------------------------------------------- #
+
+@api_router.get("/maintenance/backfill", tags=["maintenance"])
+def backfill_status() -> dict:
+    """旧库计数补齐进度：就绪板数与待补齐板号。"""
+    return service.backfill_status()
+
+
+@api_router.post("/maintenance/backfill", tags=["maintenance"])
+def run_backfill(plate_no: Optional[str] = Query(default=None)) -> dict:
+    """逐板补齐总/有效计数与面积汇总；单板失败隔离，可重复调用重试。
+
+    不传 ``plate_no`` 补齐所有待补齐板；传 ``?plate_no=P-001`` 强制重对齐
+    指定板（例如该板上次补齐失败后的重试）。报告中 ``ok=false`` 表示至少
+    一块板失败，失败板仍可被查询（读路径同快照 COUNT 兜底）且可再次重试。
+    """
+    return service.backfill_counts(plate_no=plate_no)
 
 
 # 同一套路由同时暴露在根路径与 /api 前缀下。
