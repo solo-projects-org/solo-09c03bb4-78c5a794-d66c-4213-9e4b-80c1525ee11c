@@ -1,0 +1,48 @@
+# 钢板涂层复检核算 API —— Docker Compose 启动方式：
+#   docker compose up --build          # 启动 API（后台加 -d）
+#   docker compose run --rm demo       # 另起一次性容器跑端到端试跑脚本
+#   docker compose down                # 停止（保留命名卷中的 SQLite 数据）
+#   docker compose down -v             # 停止并删除数据卷（清空数据库）
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: coating-accounting-api:latest
+    container_name: coating-accounting-api
+    ports:
+      - "8000:8000"
+    environment:
+      DB_PATH: /data/coating.db
+      TZ: UTC
+    volumes:
+      - coating-data:/data
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5); sys.exit(0 if r.status == 200 else 1)"
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 5s
+    restart: unless-stopped
+
+  # 可选的一次性试跑容器：docker compose run --rm demo
+  demo:
+    image: coating-accounting-api:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["demo"]
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      API_BASE_URL: http://api:8000
+    command: ["python", "scripts/demo_api.py"]
+
+volumes:
+  coating-data:
+    name: coating-accounting-data

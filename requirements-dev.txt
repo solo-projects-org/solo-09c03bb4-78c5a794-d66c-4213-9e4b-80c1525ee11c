@@ -1,0 +1,3 @@
+# 仅本地跑测试需要；运行 API 本身只需 requirements.txt
+pytest>=8.0
+httpx>=0.27
